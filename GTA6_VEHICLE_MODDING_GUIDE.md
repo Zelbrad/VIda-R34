@@ -46,6 +46,31 @@ levels.rpf	0x1139c38270	196608	<work>\elegy\elegy_lo_gpu0_r34.bin
 - **How it fires:** in the emulator's DirectStorage read path, when the game reads `(archive, offset, dst_size)` listed in the manifest, the emulator skips the zlib decompression and fills the destination with the **raw uncompressed file**.
 - **No entry limit, no cost:** entries are matched by `(offset, dst_size)` and files are read only when the game streams that chunk. 250+ entries cost nothing measurable.
 - **Exact size:** the replacement file MUST be byte-for-byte the decompressed size of the original stream at that offset.
+- **Relative paths:** a path that is not absolute is taken from the manifest's own folder (VIda LARP 1.3+). So a car can ship as a folder that works wherever it is unpacked.
+- **Every car of the model changes:** the game streams one copy of the host's pages for all its instances, so every '90 Elegy (street traffic, parked, spawned) becomes your car.
+
+### 2.1 Shipping a car: the car pack
+
+A car pack is a folder with the manifest and the replacement files, paths relative to the folder:
+
+```text
+cars\VIda-R34\
+  patches.txt          # the manifest: header comments + one line per replaced chunk
+  README.txt           # what it is, credits
+  car\elegy_hi_gpu0_r34.bin, elegy_mid_gpu0_r34.bin, elegy_lo_gpu0_r34.bin     # the meshes, 3 LODs
+  car\elegy_hi_cpu0_r34.bin, elegy_mid_cpu0_r34.bin, elegy_lo_cpu0_r34.bin     # the skeletons (lo cpu0 = the ROOT skeleton, §10.3)
+  car\mods\*.bin       # the host's tuning-part chunks and gpu1 pages, collapsed (§3.3): 242 on the Elegy
+```
+
+```text
+levels.rpf	0x1139f706c0	8650752	car\elegy_hi_gpu0_r34.bin
+```
+
+- In VIda (LARP edition 1.3+) the player turns a pack on in `options.ini`: `car = cars\VIda-R34` (the folder, or its `patches.txt`; relative to the VIda folder or a full path), `car = off` to turn it off. The launcher sets `LARP_RPF_PATCH` from it.
+- The launcher takes one pack (one `car` line). Several cars at once: merge their manifests into one (each car on a different host, so no two lines replace the same chunk).
+- Size: the R34 pack is 248 files, 29 MB, 10 MB zipped (the collapsed chunks are mostly zeros).
+- `tools/make_r34_pack.py` builds the folder, the relative manifest and the zip from the packer's output.
+- The pack holds the host's data with your changes: credit the original authors of everything in it (the GTA 5 mod, its source model) and say the player needs their own copy of the game.
 
 ---
 
@@ -164,7 +189,7 @@ You can port **any 2-door coupe / sports car** (Skyline, Supra, RX-7, Silvia, NS
 | **Full Cabin Interior + Turning Steering Wheel** | `0x423d60` | `0x734f50` | `15,541` | `17,123` | `143` | `16,829` | `1B` (`u8`) |
 | **Double-Sided Cabin Windows + Clear Headlight Lenses** | `0x74e880` | `0x8223c0` | `1,762` | `1,954` | `16` | `1,818` | `2B` (`u16`) |
 | **Emissive Headlight, Fog, Reverse & Taillight Bulbs** | `0x6e00b0` | `0x8109d0` | `3,556` | `3,402` | `30` | `3,654` | `2B` (`u16`) |
-| **Red Translucent Outer Taillight Lenses** (nudge `-2mm` Y) | `0x767840` | `0x8251b0` | `1,786` | `1,800` | `16` | `1,856` | `2B` (`u16`) |
+| **Red Translucent Outer Taillight Lenses** (5 mm out from the bulb along the lamp's normals, §10.3) | `0x767840` | `0x8251b0` | `1,786` | `1,800` | `16` | `1,856` | `2B` (`u16`) |
 
 > **CRITICAL GOTCHA #3 — Doors only swing in the stock DOOR draws (found 2026-12-05, v5):**
 > A draw only animates the bones its stock model uses. The stock paint VB `0x340880` has the hood `0x0B` and boot `0x17`, but **no door bones**,
@@ -480,3 +505,44 @@ General rules found while building the R34 on the `'90 Elegy`. They apply to any
 - **Inspecting stock assets before packing:** view stock `.#ft` skeletons/materials, `.#bn` collisions, and exported `.#td`/`.ttpf` PNG textures to understand how a host vehicle is laid out.
 - **Reading vehicle metadata as XML:** convert `.#mt` metadata files (`vehicles`, `handling`, `carcols`, `carvariations`, etc.) to XML to check host flags, light/wheel setup, and mod slots.
 - **Putting a custom car in-game still needs this guide's pipeline:** until an editor can write RAGE9 meshlets and RPF9 archives directly, geometry still has to be packed into the host's `gpu0`/`gpu1` + `cpu0` skeleton pages (§3–§6, §10) and loaded through the runtime manifest (§2).
+
+---
+
+## 12. Building a Car From Scratch (not from a GTA 5 mod)
+
+Everything from §3 on works for any source of geometry: the GTA 5 mod only supplies triangles, normals and part names. Nobody has built a from-scratch car this way yet, so treat this section as the plan the findings point to, not a tested recipe.
+
+**What you supply, per part (group by moving part and material):**
+- Triangles, vertex positions in metres, **x = right, y = forward, z = up**, origin at the host's origin (the Elegy's axles are at y +1.314 / -1.328; match your wheel centres to the host's axles and track, §4.3).
+- Vertex normals pointing out (or let the packer compute crease-split normals, §6).
+- Which host bone each part rides on: chassis `0x06`, hood `0x0B`, trunk `0x17`, doors `0x43`/`0x4E`, door windows `0x4C`/`0x57`, glass bones, lamp bones, steering wheel `0xAB` (§4.3). Doors must go in the host's door draws to swing (§4.2, gotcha #3).
+- A material per part, chosen from the host's own (§4.4: paint, black plastic, rubber, chrome, glass, lens, bulb, interior). **There is no texture path yet:** no new textures. Colour comes from the material and the paint colour the game applies; detail has to be geometry.
+- Three levels of detail: HI (~45-60k triangles over all draws on the Elegy), MID (two sub-levels, ~40k and ~10k), LO (~2k) (§4.2 caps). Simplify each group separately (§6, §10.6).
+
+**Getting it in:**
+1. Export each part from your 3D tool (OBJ or glTF), one file or object per (part, bone, material).
+2. Load them into the packer's group format: a dict `{(part, bone): (verts, normals, triangles)}` per material class, the same thing `extract_by_group` returns for a GTA 5 mod. From there the pipeline is the same: simplify, pack each draw within its four caps (§10.2), patch the skeleton for lamps, plate and wheels in root + hi + mid (§10.3), collapse the host's tuning parts, write the manifest.
+3. Lights: put the bulb surfaces in the bulb draw with the stock bulb attributes, the lenses 5 mm in front of them along the normals, and move the host's light bones to the centre of each of your lamps (§10.3).
+4. Interior and engine: either your own (untextured: host interior materials only) or the host's own GTA 6 parts, restored or moved (§10.4-§10.5).
+5. Render-check every view for holes before the game (§10.1, `tools/check/viewpack*.py`), then test in game.
+
+**Native GTA 6 cars as donors:** any GTA 6 car's parts can be taken the same way as the Elegy's interior and the Allander's exhaust tips: find its pages (§3.1, §10.10), decode the draw (`tools/check/stockdraw.py`), keep the triangles of the bones you want with their raw streams (`stock_draw_part`), move them rigidly if needed (§10.4) and pack them into a draw with room.
+
+---
+
+## 13. The Tools in This Repo
+
+Everything used to build the R34 is in `tools/` (list and order of use: `tools/README.md`). They are working scripts with the original PC's paths near the top: change them to yours.
+
+| Step | Script | Does |
+|---|---|---|
+| Find the host | `tools/check/vehmap.py`, `tools/check/findroot.py` | Vehicle names by archive offset; a car's root/hi/mid pages |
+| Extract | `tools/check/extract.py` | One zlib chunk of `levels.rpf` to a file (read only) |
+| Map the host | `tools/research/*`, `tools/check/vb_table.py`, `tools/check/drawbbox.py`, `tools/check/bonelist.py` | Draws (VB/IB), caps, bones, materials of the host |
+| Decode a draw | `tools/check/stockdraw.py` (`decode_draw`) | Positions, triangles, bones and raw attributes of any draw |
+| Pack | `tools/pack_r34_into_elegy.py` (+ `tools/grille_lattice.py`) | The whole port: GTA 5 parse, groups, simplify, pack, skeleton, lamps, stock parts, manifest |
+| Check | `tools/check/render.py`, `tools/check/viewpack.py`, `tools/check/viewpack9.py`, `tools/check/viewsrc.py` | Offline renders (numpy, no GPU) of the packed car or the source mod; magenta = see-through |
+| Measure | `tools/check/v9/*`, `tools/check/hoodfit*.py`, `tools/check/intfit.py`, ... | Fit checks: engine under hood, interior inside the shell, door card in the door, lens to bulb gap |
+| Ship | `tools/make_r34_pack.py` | The car pack (§2.1) and its zip |
+
+Key functions in the packer, by what they do: `load_r34_geoms` / `extract_by_group` (read a GTA 5 `.yft` into part groups), `simplify_grouped` (QEM per group, `preserve_border`), `split_crease_normals` (§6), `pack_slot` / `pack_fit` / `mesh_fits` (write a draw within its caps, §3.2-§3.4), `pack_paint_with_overflow` (§10.2), `stock_lamp_transfer` (lamp attributes from the stock lamps), `restore_stock_vbs` / `cull_stock_tris` / `stock_draw_part` / `elegy_bay_part` (use the host's own parts, §10.4), `outside_shell` (§10.5), `collapse_all_vbs_raw` (§3.3).

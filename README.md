@@ -1,6 +1,6 @@
 # VIda-R34: Nissan Skyline GT-R R34 for GTA 6 (VIda)
 
-<!-- VIDEO: in GitHub's web editor, drag r34.mp4 here; GitHub puts its player link in this place. -->
+https://github.com/user-attachments/assets/e9f280b7-9426-4ad2-b077-67427c62d1fb
 
 A Nissan Skyline GT-R (BNR34) in GTA 6, in place of the **Annis '90 Elegy**: every '90 Elegy in the game, on the street or spawned, becomes the R34.
 
@@ -58,4 +58,8 @@ Nissan and Skyline GT-R are trademarks of Nissan. Not affiliated with Rockstar G
 
 ## Make your own
 
-How it was done, file formats, offsets and every pitfall we hit: [GTA6_VEHICLE_MODDING_GUIDE.md](GTA6_VEHICLE_MODDING_GUIDE.md). Free to use.
+How it was done, file formats, offsets and every pitfall we hit: [GTA6_VEHICLE_MODDING_GUIDE.md](GTA6_VEHICLE_MODDING_GUIDE.md). It covers porting a GTA 5 car mod, building a car from scratch (§12), using GTA 6's own cars as donors, and shipping a car pack for VIda (§2.1). Free to use.
+
+## Tools
+
+Every script used to build the R34 (packer, offline renderer, format research, fit checks, pack builder): [tools/](tools/) ([list and order of use](tools/README.md)). Working scripts with the original paths near the top: change them to yours.
