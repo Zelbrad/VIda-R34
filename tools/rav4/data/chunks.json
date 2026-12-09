@@ -1,0 +1,4 @@
+{"base_note": "absolute offsets in levels.rpf of each zlib chunk (stored data) and its decoded size: cpu0, cpu1, gpu0, gpu1",
+ "allander_hi":  [["0x11452c2010", 458752], ["0x11452e37a0", 11456], ["0x11452e4300", 10354688], ["0x1145780610", 16000]],
+ "allander_mid": [["0x11457b7010", 524288], ["0x11457da700", 4096],  ["0x11457dac60", 9502720], ["0x1145c17f00", 30272]],
+ "allander":     [["0x1145006010", 786432], ["0x114504ef00", 27168], ["0x1145050760", 262144], ["0x114506aaf0", 20112]]}

@@ -425,6 +425,106 @@ def build_meshlets(tris, max_verts=128, max_tris=128):
             meshlets.append((v_list, t_list))
     return meshlets
 
+
+# ---------------------------------------------------------------------------------------------------------------
+# v10 (doors / hood / boot / steering wheel did not move): two things the stock pages do that the packer did not.
+#  1. Every stock meshlet has ONE bone label (u16 per meshlet, 0xFFFF when it mixes bones) in the u16 array right
+#     after the IB's vertex references (present when the IB header flag 0x4000 is set). The packer rewrote the
+#     meshlets but left the stock array, so meshlet k kept the label of stock meshlet k. Now meshlets are built
+#     per bone and the array is rewritten.
+#  2. Slot 17 (4 x u16) has two modes: rigid (u0 = 0x8000 | bone: steering wheel, door glass, wheels) and CAGE
+#     (u0 = a deformation cell number, u1..u3 linear in position within that cell): the stock doors, door
+#     cards, hood and boot are all in cage mode, every cell belonging to one part. A vertex of a moving body
+#     part in rigid mode is not carried by that part. CELL_BONES parts take a cell of their own part instead.
+# ---------------------------------------------------------------------------------------------------------------
+CELL_BONES = frozenset({0x0B, 0x17, 0x43, 0x44, 0x4E, 0x4F})   # bonnet, boot, doors, door cards (stock: cage mode)
+USE_CAGE_CELLS = True
+_CAGE = {"table": None}
+
+def build_meshlets_by_bone(tris, v_bones, max_verts=128, max_tris=128):
+    """[(bone, (v_list, t_list)), ...]: meshlets that never mix bones (bone 0xFFFF for a triangle whose vertices do)."""
+    groups = {}
+    for t in tris:
+        bs = {v_bones[v] for v in t}
+        groups.setdefault(next(iter(bs)) if len(bs) == 1 else 0xFFFF, []).append(t)
+    out = []
+    for b, ts in groups.items():
+        for ml in build_meshlets(ts, max_verts, max_tris):
+            out.append((b, ml))
+    return out
+
+def stock_cage_table(gpu_path):
+    """Every vertex of a stock gpu page that has slot 17 in cage mode: (positions, bone, cell, u1..u3) and each
+    cell's linear map position -> (u1, u2, u3). Used to give new vertices of a moving part a cell of that part."""
+    gpu = Path(gpu_path).read_bytes()
+    Ps, Bs, Cs, As = [], [], [], []
+    pos = 0
+    while True:
+        i = gpu.find(b"\x42\x40\x00\x00", pos)
+        if i == -1: break
+        pos = i + 4
+        if i & 0xf or i + 0x80 >= len(gpu): continue
+        hdr = struct.unpack_from("<20I", gpu, i)
+        sl = sorted([(k, (x >> 8) * 2) for k, x in enumerate(hdr[:18]) if x], key=lambda t: t[1])
+        if len(sl) < 2 or sl[0][1] != 0x80: continue
+        nv = (sl[1][1] - 0x80) // 8
+        swz, = struct.unpack_from("<I", gpu, i + 0x6c)
+        if not (1 <= nv <= 200000 and swz in (0, 1, 2)) or i + 0x80 + nv * 8 > len(gpu): continue
+        st = {}
+        for j, (k, o) in enumerate(sl):
+            st[k] = (o, (sl[j + 1][1] - o) // nv if j + 1 < len(sl) else (8 if k == 17 else 4))
+        if 17 not in st or st[17][1] != 8 or 8 not in st: continue
+        bias = struct.unpack_from("<3f", gpu, i + 0x60); sc = struct.unpack_from("<3f", gpu, i + 0x70)
+        q = np.frombuffer(gpu, "<u4", nv * 2, i + 0x80).reshape(-1, 2).astype(np.uint64)
+        pw0, pw1 = q[:, 0], q[:, 1]
+        a = bias[0] + sc[0] * (pw0 >> 8).astype(np.float64)
+        b = bias[1] + sc[1] * (((pw1 & 0xffff) << 8) | (pw0 & 0xff)).astype(np.float64)
+        c = bias[2] + sc[2] * (pw1 >> 16).astype(np.float64)
+        P = np.stack([c, b, a] if swz == 0 else ([b, c, a] if swz == 1 else [a, b, c]), 1)
+        o8, s8 = st[8]
+        if s8 == 1: B = np.frombuffer(gpu, np.uint8, nv, i + o8).astype(int)
+        else: B = np.frombuffer(gpu, "<u2", nv * s8 // 2, i + o8).reshape(nv, s8 // 2)[:, 0].astype(int)
+        S = np.frombuffer(gpu, "<u2", nv * 4, i + st[17][0]).reshape(nv, 4).astype(float)
+        Ps.append(P); Bs.append(B); Cs.append(S[:, 0].astype(int)); As.append(S[:, 1:])
+    if not Ps: return None
+    P, B, C, A = np.concatenate(Ps), np.concatenate(Bs), np.concatenate(Cs), np.concatenate(As)
+    keep = (C & 0x8000) == 0
+    P, B, C, A = P[keep], B[keep], C[keep], A[keep]
+    fit = {}
+    for c in np.unique(C):
+        m = C == c
+        fit[c] = np.linalg.lstsq(np.c_[P[m], np.ones(m.sum())], A[m], rcond=None)[0] if m.sum() >= 4 else None
+    return P, B, C, A, fit
+
+def set_cage_source(gpu_path):
+    """Call once per LOD before packing it, with that LOD's stock gpu0 page."""
+    _CAGE["table"] = stock_cage_table(gpu_path) if USE_CAGE_CELLS else None
+
+def cage_words(verts, v_bones):
+    """slot 17 for vertices of CELL_BONES parts: the cell of the nearest stock vertex of the same bone, with the
+    coordinates from that cell's linear map (as the stock vertices of that cell have them). {vertex: (u0, u1, u2, u3)}"""
+    tab = _CAGE["table"]
+    if tab is None: return {}
+    from scipy.spatial import cKDTree
+    P, B, C, A, fit = tab
+    out = {}
+    V = np.asarray(verts, dtype=float); VB = np.asarray(v_bones)
+    for b in np.unique(VB):
+        if int(b) not in CELL_BONES: continue
+        on = np.nonzero(B == b)[0]
+        if not len(on): continue
+        m = np.nonzero(VB == b)[0]
+        _, j = cKDTree(P[on]).query(V[m])
+        j = on[j]; cells = C[j]; co = A[j].copy()
+        for cc in np.unique(cells):
+            if fit.get(cc) is None: continue
+            k = cells == cc
+            co[k] = np.c_[V[m][k], np.ones(k.sum())] @ fit[cc]
+        co = np.clip(np.round(co), 0, 65535).astype(int)
+        for n, vi in enumerate(m):
+            out[int(vi)] = (int(cells[n]), int(co[n, 0]), int(co[n, 1]), int(co[n, 2]))
+    return out
+
 def parse_vb_info(gpu, goff):
     assert gpu[goff:goff+4] == b"\x42\x40\x00\x00"
     hdr = struct.unpack_from("<20I", gpu, goff)
@@ -469,7 +569,16 @@ def pack_slot(gpu, vb_off, ib_off, verts, norms, tris, v_bones, default_attrs, v
     w0, nt_cap, vi_cap = struct.unpack_from("<3I", gpu, ib_off)
     nm_cap = w0 & 0x1ffff
 
-    meshlets = build_meshlets(tris, max_verts=128, max_tris=128)
+    ml_bone = build_meshlets_by_bone(tris, v_bones)
+    if len(ml_bone) <= nm_cap:
+        meshlets = [ml for _, ml in ml_bone]; meshlet_bones = [b for b, _ in ml_bone]
+    else:   # no room for one meshlet per bone run: mixed meshlets, labelled by their vertices (0xFFFF when mixed)
+        meshlets = build_meshlets(tris, max_verts=128, max_tris=128)
+        meshlet_bones = []
+        for vl, tl in meshlets:
+            bs = {v_bones[v] for t in tl for v in (vl[t[0]], vl[t[1]], vl[t[2]])}
+            meshlet_bones.append(next(iter(bs)) if len(bs) == 1 else 0xFFFF)
+        print(f"  note {label}: {len(ml_bone)} single-bone meshlets > {nm_cap}: mixed meshlets, labelled 0xFFFF where mixed")
     tot_vi = sum(len(vl) for vl, _ in meshlets)
     tot_t = sum(len(tl) for _, tl in meshlets)
     assert len(verts) <= nv_cap, f"{label}: verts {len(verts)} > {nv_cap}"
@@ -542,6 +651,7 @@ def pack_slot(gpu, vb_off, ib_off, verts, norms, tris, v_bones, default_attrs, v
                     struct.pack_into("<H", out_b, i * 8, bid)
             gpu[base : base + nv_cap * st] = out_b
         elif idx == 17:
+            cage = cage_words(verts, v_bones) if _CAGE["table"] is not None else {}
             # v5e: slot 17 (4 x u16) is RAGE9's vehicle skinning/deformation stream.
             # Bit 15 (0x8000 | bone_id) selects direct rigid bone transform using rest position
             # quantized in [-4m, +4m]: u = round((coord * 0.125 + 0.5) * 65535.0).
@@ -552,6 +662,8 @@ def pack_slot(gpu, vb_off, ib_off, verts, norms, tris, v_bones, default_attrs, v
                     raw = _raw_attr(v_attrs, i, 17, 8)
                     if raw is not None:
                         out_17[i * 8:(i + 1) * 8] = raw; continue
+                    if i in cage:     # v10: a moving body part (door, hood, boot): a cell of its own part
+                        struct.pack_into("<4H", out_17, i * 8, *cage[i]); continue
                     x, y, z = verts[i] if i < len(verts) else verts[0]
                     bid = v_bones[i] if i < len(v_bones) else v_bones[0]
                     u0 = 0x8000 | (bid & 0x7fff)
@@ -599,6 +711,11 @@ def pack_slot(gpu, vb_off, ib_off, verts, norms, tris, v_bones, default_attrs, v
         struct.pack_into("<I", gpu, pt_base + ti * 4, 0)
     for vi in range(cur_vi, vi_cap):
         struct.pack_into("<H", gpu, vi_base + vi * 2, 0)
+    # v10: the per-meshlet bone array right after the references (IB header flag 0x4000)
+    if (w0 >> 16) & 0x4000:
+        bn_base = vi_base + vi_cap * 2
+        for mid in range(nm_cap):
+            struct.pack_into("<H", gpu, bn_base + mid * 2, meshlet_bones[mid] if mid < len(meshlet_bones) else 0xFFFF)
 
     for t in range(nt_cap):
         packed, = struct.unpack_from("<I", gpu, pt_base + t * 4)
@@ -1864,6 +1981,7 @@ def main():
     # ==================== 1. ELEGY_HI (Close-up HQ — MAX FIDELITY + 35° CREASE NORMALS!) ====================
     print("\n=== PACKING elegy_hi (8,650,752 B) ===")
     hi_gpu = bytearray((WORK_ELEGY / "elegy_hi_gpu0.bin").read_bytes())
+    set_cage_source(WORK_ELEGY / "elegy_hi_gpu0.bin")   # v10: stock cage cells of this LOD (before the collapse)
     n_col = collapse_all_vbs_raw(hi_gpu)
     print(f"  Collapsed all {n_col} original elegy_hi VBs.")
 
@@ -1978,6 +2096,7 @@ def main():
     # ==================== 2. ELEGY_MID (LOD1 + LOD2) ====================
     print("\n=== PACKING elegy_mid (8,781,824 B) ===")
     mid_gpu = bytearray((WORK_ELEGY / "elegy_mid_gpu0.bin").read_bytes())
+    set_cage_source(WORK_ELEGY / "elegy_mid_gpu0.bin")   # v10: stock cage cells of this LOD (before the collapse)
     n_col = collapse_all_vbs_raw(mid_gpu)
     print(f"  Collapsed all {n_col} original elegy_mid VBs.")
 
@@ -2092,6 +2211,7 @@ def main():
     # ==================== 3. ELEGY_LO (Far Distance) ====================
     print("\n=== PACKING elegy_lo (196,608 B) ===")
     lo_gpu = bytearray((WORK_ELEGY / "elegy_lo_gpu0.bin").read_bytes())
+    set_cage_source(WORK_ELEGY / "elegy_lo_gpu0.bin")   # v10: stock cage cells of this LOD (before the collapse)
     n_col = collapse_all_vbs_raw(lo_gpu)
     print(f"  Collapsed all {n_col} original elegy_lo VBs.")
 

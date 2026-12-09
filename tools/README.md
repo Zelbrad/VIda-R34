@@ -131,3 +131,8 @@ They are working scripts, not a finished program: read before running.
 | `verify_normals_and_r34.py` | 1. Check signed dot product of s2_oct10u_0_10 vs geometric face normal on ganado_hi |
 
 `check/elegy_bones.txt`: the '90 Elegy's bones (index, parent, name, rest position).
+
+## rav4/
+
+A second car with the same method: the 2026 Toyota RAV4 GR Sport on the Karin Allander (`rav4/README.md`).
+`pack_r34_into_elegy.py` v10: per-meshlet bone labels and cage cells, so doors, hood, boot and steering wheel move.
